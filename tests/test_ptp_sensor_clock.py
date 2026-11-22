@@ -110,3 +110,40 @@ def test_a_big_mid_run_backward_step_is_still_refused(tmp_path):
     ptp = stepped([(300, -400)])             # mid-run, backwards, 0.4 s
     with pytest.raises(ParseError, match="not strictly increasing"):
         GocatorIndex.build(write(tmp_path, ptp))
+
+
+
+def standing_start():
+    """Sensor gaps of a cart pulling away from a stop, as in 20261015.093650:
+    210, 98, 71, 59, 50, 44 ... ms, settling to STEP_US."""
+    first = [210_498, 98_304, 71_306, 58_918, 50_164, 44_029, 39_633, 36_379]
+    gaps = np.array(first + [STEP_US] * (N - 1 - len(first)), dtype=np.float64)
+    ts = 17_920_000_000 + np.concatenate([[0], np.cumsum(gaps)])
+    ptp = 1792168914000000 + np.concatenate([[0], np.cumsum(gaps * 0.976)])
+    return ts.astype(np.int64), ptp.astype(np.int64)
+
+
+def test_a_standing_start_is_not_taken_for_a_sensor_clock_jump(tmp_path):
+    """20261015.093650 R (Derek, 2026-11-22): PTP stepped +54.3 ms at frame 2,
+    +108.6 at frame 5 and -54.3 at frame 42 while the cart pulled away. The
+    shrinking gaps of the start made the sensor clock look like it jumped,
+    and the whole laser was refused over 41 profiles."""
+    ts, true = standing_start()
+    ptp = true.copy()                     # off the steady clock, as measured:
+    ptp[0] -= 108_600                     # row 0: -108.6 ms
+    ptp[1:4] -= 54_300                    # rows 1-3: -54.3 ms
+    ptp[4:41] += 54_300                   # rows 4-40: +54.3 ms, then on time
+    idx = GocatorIndex.build(write(tmp_path, ptp, ts=ts))
+    assert idx.ptp_suspect is None
+    assert idx.ptp_step["moved_rows"] == 41
+    assert np.max(np.abs(idx.ptp_us - true)) <= 50
+
+
+def test_a_standing_start_with_a_real_sensor_jump_is_still_held(tmp_path):
+    """The check is loosened only where the PTP gap broke and the sensor gap
+    did not. A sensor clock that jumps with it still holds the file."""
+    ts, ptp = standing_start()
+    ts[1:] += 54_300                      # the sensor clock jumps, PTP does not
+    idx = GocatorIndex.build(write(tmp_path, ptp, ts=ts))
+    assert idx.ptp_step is None
+    assert "sensor clock also jumped" in idx.ptp_suspect["why"]

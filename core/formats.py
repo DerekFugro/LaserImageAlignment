@@ -834,6 +834,29 @@ PTP_SENSOR_MAX_JUMP_US = 250_000
 PTP_SENSOR_MAX_MOVED_FRAC = 0.25
 
 
+# A standing start fooled the sensor-clock check (20261015.093650 R, Derek
+# 2026-11-22). The cart pulls away from a stop, so the gap between profiles
+# shrinks fast - 210, 98, 71, 59, 50 ms - and the first gap reads as a
+# "jump" against the typical gap nearby, though the sensor clock is fine (it
+# matches the other laser's to the microsecond). The whole laser was
+# refused over 41 profiles. So when the sensor gap looks out of line, ask
+# which clock broke from its own neighbours: a PTP step bends the PTP gap
+# away from the ones beside it and leaves the sensor gap on its trend.
+# Only a gap the PTP clock broke from clearly more than the sensor clock
+# (by PTP_GAP_BREAK_MARGIN) is let through; anything else stays suspect.
+PTP_GAP_BREAK_MARGIN = 0.095      # log(1.1): 10% further out of line
+
+
+def _gap_break(gaps: np.ndarray, j: int) -> float:
+    """How far gap `j` sits from the gaps either side of it, as the larger
+    |log ratio|. A gap that is not forward is broken outright."""
+    x = float(gaps[j])
+    if x <= 0:
+        return float("inf")
+    nb = [float(gaps[i]) for i in (j - 1, j + 1) if 0 <= i < len(gaps) and gaps[i] > 0]
+    return max((abs(np.log(x / v)) for v in nb), default=0.0)
+
+
 def _sensor_residual(ptp: np.ndarray, ts: np.ndarray, rows: np.ndarray) -> np.ndarray:
     """PTP minus the sensor clock mapped onto PTP by a straight line fitted
     on `rows`, in microseconds."""
@@ -895,7 +918,10 @@ def _align_ptp_to_sensor(idx: "GocatorIndex") -> str:
         near = np.delete(dts[max(k - 11, 0):k + 10], min(k - 1, 10))
         sdt = float(np.median(near)) if len(near) else float(np.median(dts))
         if not (0.5 * sdt <= float(ts[k] - ts[k - 1]) <= 1.5 * sdt):
-            return suspect(f"the sensor clock also jumped at frame {int(idx.frame[k])}")
+            # out of line with the typical gap - but at a standing start
+            # every early gap is; see PTP_GAP_BREAK_MARGIN
+            if not (_gap_break(dptp, k - 1) > _gap_break(dts, k - 1) + PTP_GAP_BREAK_MARGIN):
+                return suspect(f"the sensor clock also jumped at frame {int(idx.frame[k])}")
         step_enc = float(idx.encoder[k] - idx.encoder[k - 1])
         if notch <= 0 or not (0.5 * notch <= step_enc <= 1.5 * notch):
             return suspect(f"the encoder jumped at the PTP step at frame {int(idx.frame[k])}")
