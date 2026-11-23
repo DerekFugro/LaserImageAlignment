@@ -565,3 +565,40 @@ class TestNavCoverageOfALaserIsScopedToThatLaser:
         assert TARGET_GOCATOR_R in blocked
         assert TARGET_IMAGES not in blocked and TARGET_CSV not in blocked
         assert TARGET_GOCATOR_L not in blocked
+
+
+
+class TestCartSpeed:
+    """20261013.150635 (Derek, 2026-11-23): 800 m in 99 s, up to 17 m/s - the
+    cart was not on a sidewalk - and the report blamed the laser PTP sync."""
+
+    def test_a_walking_run_is_quiet(self):
+        dmi, nav, triggers = parked_then_moving(speed=1.2)
+        c = run_checks(dmi=dmi, nav=nav, triggers=triggers)["content.cart_speed"]
+        assert c.severity is Severity.PASS
+
+    def test_the_fastest_real_runs_are_not_flagged(self):
+        # 20261014.143611: a good run that peaked at 5.0 m/s
+        dmi, nav, triggers = parked_then_moving(speed=5.0)
+        c = run_checks(dmi=dmi, nav=nav, triggers=triggers)["content.cart_speed"]
+        assert c.severity is Severity.PASS
+
+    def test_road_speed_warns_in_plain_words(self):
+        dmi, nav, triggers = parked_then_moving(speed=8.0)
+        c = run_checks(dmi=dmi, nav=nav, triggers=triggers)["content.cart_speed"]
+        assert c.severity is Severity.WARN
+        assert "road speed" in c.message and "not a survey run" in c.message
+        assert c.values["max_speed_ms"] == pytest.approx(8.0, abs=0.1)
+
+    def test_a_failed_laser_fit_at_road_speed_does_not_blame_the_clock(self):
+        from core.alignment import PtpOffsetResult
+        dmi, nav, triggers = parked_then_moving(speed=8.0)
+        d0, d1 = float(triggers.dist_m[0]), float(triggers.dist_m[-1])
+        goc, _ = gocator_over(nav, 37.0, d0, d1)
+        bad = PtpOffsetResult(offset_s=37.0, r=0.001, passed=False, n_used=5000,
+                              sweep_offsets=np.array([]), sweep_r=np.array([]),
+                              message="placed at the fixed TAI-UTC 37.000 s; the fit found 39.538 s")
+        c = run_checks(dmi=dmi, nav=nav, triggers=triggers, gocator_l=goc,
+                       ptp_l=bad)["content.gocator_L_ptp"]
+        assert c.severity is Severity.FAIL
+        assert "does not mean the laser PTP clock is out" in c.message

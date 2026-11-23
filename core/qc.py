@@ -107,6 +107,27 @@ STALL_M = 0.10
 REALTIME_VS_EXPORT_WARN_PCT = 5.0   # content.realtime_vs_export: INFO up to this
 UTC_EDGE_OK_S = 2.0                 # content.utc_covers_triggers: silent up to this
 
+# content.cart_speed (Derek, 2026-11-23). 20261013.150635 covered 800 m in
+# 99 s, up to 17 m/s - the cart was on a vehicle, not on a sidewalk - and
+# the report blamed the laser PTP sync: the cameras caught 502 of 1067
+# triggers and the lasers, scanning flat out, covered 366 m of the 800, so
+# nothing could be matched. Real runs top out near 5 m/s (10 s average;
+# 305 runs of Oct 5-17: 99th percentile 5.03, 20261014.143611 fine at 5.0),
+# so 6 m/s is clear of them and says it in plain words instead.
+CART_SPEED_MAX_MS = 6.0
+CART_SPEED_WINDOW_S = 10.0
+
+
+def _fastest_stretch(dmi) -> tuple[float, int]:
+    """(fastest CART_SPEED_WINDOW_S average speed in m/s, seconds of the run
+    over CART_SPEED_MAX_MS) from the SBG's own distance."""
+    t, x = np.asarray(dmi.epoch_s, float), np.asarray(dmi.dist_m, float)
+    if len(t) < 2 or t[-1] - t[0] <= CART_SPEED_WINDOW_S:
+        return 0.0, 0
+    grid = np.arange(t[0], t[-1] - CART_SPEED_WINDOW_S, 1.0)
+    v = (np.interp(grid + CART_SPEED_WINDOW_S, t, x) - np.interp(grid, t, x)) / CART_SPEED_WINDOW_S
+    return float(v.max()), int((v > CART_SPEED_MAX_MS).sum())
+
 # Biggest gap between consecutive triggers before it is a hole in the
 # collection rather than ordinary spacing jitter. Triggers are nominally
 # 0.750 m apart; measured spacing on real runs sits between 0.566 and
@@ -1080,6 +1101,24 @@ def check_content(pr: ParsedRun, report: QCReport,
     # travel", and the trigger fires on the last moving sample before the
     # cart is set down, so a speed test can be satisfied by that one sample
     # and skip nothing.
+    road_speed = False
+    if pr.dmi is not None:
+        fastest, secs = _fastest_stretch(pr.dmi)
+        road_speed = fastest > CART_SPEED_MAX_MS
+        report.add(
+            "content.cart_speed", "Cart speed",
+            Severity.WARN if road_speed else Severity.PASS,
+            (f"the cart moved at road speed: up to {fastest:.1f} m/s "
+             f"({fastest * 3.6:.0f} km/h), {secs} s above {CART_SPEED_MAX_MS:.0f} m/s. "
+             "A sidewalk run tops out near 5 m/s. At this speed the cameras "
+             "skip triggers and the lasers cannot keep up, so this is "
+             "probably not a survey run (the cart carried on a vehicle?)"
+             if road_speed else
+             f"fastest {CART_SPEED_WINDOW_S:.0f} s: {fastest:.1f} m/s "
+             f"(limit {CART_SPEED_MAX_MS:.0f} m/s)"),
+            max_speed_ms=fastest, seconds_over=secs,
+        )
+
     if pr.dmi is not None and pr.nav is not None:
         if triggers is not None and len(triggers.utc_s) > 1:
             a, b = float(triggers.utc_s[0]), float(triggers.utc_s[-1])
@@ -1310,6 +1349,11 @@ def check_content(pr: ParsedRun, report: QCReport,
                            f"missing (about {expected:,.0f} expected, one every "
                            f"{step_m * 1000:.2f} mm). Its CSV gets no GPS; the photos "
                            "do not use the lasers and are not affected")
+            if road_speed and not ptp.passed:
+                # not a clock fault: see content.cart_speed
+                msg += ("; the cart was moving at road speed (content.cart_speed), "
+                        "so the lasers could not keep up - this does not mean "
+                        "the laser PTP clock is out")
             report.add(
                 f"content.gocator_{side}_ptp", f"Gocator {side} PTP offset",
                 Severity.PASS if ptp.passed else Severity.FAIL, msg,
