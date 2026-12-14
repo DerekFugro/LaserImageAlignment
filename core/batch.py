@@ -800,6 +800,8 @@ def write_run_mapping_csv(report: "BatchReport", out_path: Path) -> Path:
                              f"'{stamp} DataLogger'")
             if e is None:
                 notes.append("no row in the ACS Daily file")
+            elif e.mixed_note:
+                notes.append(e.mixed_note)      # several Daily rows (2026-12-14)
             w.writerow({
                 "run_id": bracket_stamp(o.run_id),
                 "sbg_stamp": bracket_stamp(stamp), "sbg_skew_s": skew,
@@ -836,7 +838,8 @@ def write_run_mapping_csv(report: "BatchReport", out_path: Path) -> Path:
             if e.excluded:
                 status = "not_processed"
                 note = (f"Status '{e.status}' in the ACS Daily file - "
-                        "marked not to be processed")
+                        "marked not to be processed"
+                        + (f"; {e.mixed_note}" if e.mixed_note else ""))
             else:
                 status = "not_found"
                 note = "in the ACS Daily file but no folders on disk for it"

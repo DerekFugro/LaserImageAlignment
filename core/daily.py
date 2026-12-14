@@ -32,6 +32,13 @@ STAMP_RE = re.compile(r"\[(\d{8}\.\d{6})\]")
 # Derek's rule (2026-09-01): any row with an X is not processed. It is his
 # call and not a judgement this app makes for itself, which is why this is a
 # set of literal statuses and not a heuristic about run length.
+#
+# A SESSION can hold several sections, one Daily row each (Derek, 2026-12-14):
+# the session is skipped only when EVERY row is X. One non-X row and the whole
+# session is processed as if there were no X - Mike removes X sections
+# downstream from the Dailies. Until then each row overwrote the last, the
+# crew logs the X section last, and 32 sessions with 75 good sections were
+# dropped (Oct 30 - Nov 24). See parse_daily / _one_entry.
 EXCLUDED_STATUS = frozenset({"X"})
 
 
@@ -52,6 +59,25 @@ class DailyEntry:
     # readable - and never as "no row in the Daily" (2026-10-20).
     problem: str = ""
     comments: str = ""    # Comments column, verbatim
+    # Sessions with several Daily rows (2026-12-14): how many rows, and the
+    # sections of the X ones. One row: 1 and () - nothing changes.
+    n_sections: int = 1
+    x_sections: tuple = ()
+    all_sections: tuple = ()
+
+    @property
+    def mixed_note(self) -> str:
+        """One line for a session with more than one Daily row; "" otherwise."""
+        n, xs = self.n_sections, list(self.x_sections)
+        if n <= 1:
+            return ""
+        if xs and len(xs) == n:
+            return f"all {n} sections X ({', '.join(xs)})"
+        if xs:
+            return (f"mixed: {len(xs)} of {n} sections X ({', '.join(xs)}) - "
+                    f"processed whole, labelled section {self.section}")
+        return (f"{n} sections in the Daily ({', '.join(self.all_sections)}) - "
+                f"labelled section {self.section}")
 
     @property
     def added_by_orchestrator(self) -> bool:
@@ -159,7 +185,7 @@ def parse_daily(path: Path) -> dict[str, DailyEntry]:
     only the Daily-start check needs it. Anything else unreadable keeps the
     row with `problem` set, and preflight skips the run with that reason.
     """
-    out: dict[str, DailyEntry] = {}
+    rows: dict[str, list[DailyEntry]] = {}
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
             m = STAMP_RE.search(row.get("FILENAME") or "")
@@ -183,7 +209,7 @@ def parse_daily(path: Path) -> dict[str, DailyEntry]:
             section = str(row.get("HEADER") or "").strip()
             if not section:
                 problems.append("HEADER (section) is blank")
-            out[m.group(1)] = DailyEntry(
+            rows.setdefault(m.group(1), []).append(DailyEntry(
                 run_id=m.group(1),
                 section=section,
                 direction=str(row.get("Direction") or "").strip(),
@@ -194,8 +220,35 @@ def parse_daily(path: Path) -> dict[str, DailyEntry]:
                 status=str(row.get("Status") or "").strip(),
                 problem="; ".join(problems),
                 comments=str(row.get("Comments") or "").strip(),
-            )
-    return out
+            ))
+    return {rid: _one_entry(es) for rid, es in rows.items()}
+
+
+def _section_key(e: DailyEntry) -> tuple:
+    """Lowest section NUMBER first (SummaryReport makes the same choice);
+    a non-numeric or blank section after every number. The rest only breaks
+    ties, so the pick never depends on the order of the rows."""
+    s = e.section
+    num = int(s) if s.isdigit() else None
+    return (num is None, num or 0, s, repr(e.from_km), repr(e.to_km),
+            e.direction, e.status, repr(e.lat_beg), repr(e.lon_beg),
+            e.comments, e.problem)
+
+
+def _one_entry(entries: list[DailyEntry]) -> DailyEntry:
+    """One decision per session (Derek, 2026-12-14): excluded only when
+    every row is X. The row kept is the lowest-numbered non-X section -
+    or, when all are X, the lowest X one - so the result is the same
+    whatever order the crew logged the rows in."""
+    if len(entries) == 1:
+        return entries[0]
+    keep = [e for e in entries if not e.excluded] or entries
+    chosen = min(keep, key=_section_key)
+    ordered = sorted(entries, key=_section_key)
+    chosen.n_sections = len(entries)
+    chosen.x_sections = tuple(e.section for e in ordered if e.excluded)
+    chosen.all_sections = tuple(e.section for e in ordered)
+    return chosen
 
 
 # ---------------------------------------------------------------------------
